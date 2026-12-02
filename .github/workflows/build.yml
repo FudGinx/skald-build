@@ -10,6 +10,9 @@ on:
       ref:
         description: "коммит/ветка исходников"
         default: "main"
+      cpu:
+        description: "avx2 или avx512 (Tiger Lake / i5-11400H умеет AVX-512)"
+        default: "avx512"
 permissions:
   contents: write
 jobs:
@@ -32,18 +35,19 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@v1
       - name: Сборка
         shell: cmd
+        env:
+          CPUFLAGS: ${{ inputs.cpu == 'avx512' && '-DGGML_AVX512=ON -DGGML_AVX512_VNNI=ON -DGGML_AVX512_VBMI=ON' || '' }}
         run: |
           cd src
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DLLAMA_CURL=OFF -DBUILD_SHARED_LIBS=ON
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON %CPUFLAGS% -DLLAMA_CURL=OFF -DBUILD_SHARED_LIBS=ON
           cmake --build build --config Release -j 4 --target llama-server llama-cli llama-bench
       - name: Упаковка
         shell: bash
         run: |
           mkdir out
           cp src/build/bin/*.exe src/build/bin/*.dll out/ 2>/dev/null || true
-          cp "$CUDA_PATH/bin/cudart64_12.dll" "$CUDA_PATH"/bin/cublas64_12.dll "$CUDA_PATH"/bin/cublasLt64_12.dll out/
-          cd out && 7z a ../${{ inputs.project }}-${SHA}-win-cuda12-sm86.zip *
+          cd out && 7z a ../${{ inputs.project }}-${SHA}-${{ inputs.cpu }}-win-cuda12-sm86.zip *
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.project }}-${{ env.SHA }}
+          tag_name: ${{ inputs.project }}-${{ env.SHA }}-${{ inputs.cpu }}
           files: ${{ inputs.project }}-*.zip
