@@ -7,3 +7,11 @@
 - llama.cpp — https://github.com/ggml-org/llama.cpp (MIT)
 
 Свои правки лежат в `patches/<проект>/*.patch` и применяются перед сборкой.
+
+## Сборки
+
+| Тег | Что | Зачем |
+|---|---|---|
+| ik_llama.cpp-18a84aae | ik_llama.cpp, Windows, CUDA 12.4, sm_86 | проверка адаптивного числа экспертов (`-ser`) для Qwen3-30B-A3B |
+
+SHA256 zip: `5924db0eb7c1b1bf30f8c0d41a44f19645070c0b831fcf19276fcefbe896bd3b`
