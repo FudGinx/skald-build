@@ -1,0 +1,49 @@
+# Сборка llama-server под Windows + CUDA (RTX 3050 = sm_86) из открытого кода.
+# Запуск: вкладка Actions → "build" → Run workflow. Результат — zip в Releases.
+name: build
+on:
+  workflow_dispatch:
+    inputs:
+      project:
+        description: "ik_llama.cpp или llama.cpp"
+        default: "ik_llama.cpp"
+      ref:
+        description: "коммит/ветка исходников"
+        default: "main"
+permissions:
+  contents: write
+jobs:
+  win-cuda:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Исходники
+        shell: bash
+        run: |
+          if [ "${{ inputs.project }}" = "llama.cpp" ]; then URL=https://github.com/ggml-org/llama.cpp; else URL=https://github.com/ikawrakow/ik_llama.cpp; fi
+          git clone "$URL" src
+          cd src && git checkout "${{ inputs.ref }}" && echo "SHA=$(git rev-parse --short HEAD)" >> $GITHUB_ENV
+          for p in ../patches/${{ inputs.project }}/*.patch; do [ -f "$p" ] && git apply "$p" && echo "применён $p"; done; true
+      - uses: Jimver/cuda-toolkit@v0.2.19
+        with:
+          cuda: "12.4.1"
+          method: network
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "thrust", "visual_studio_integration"]'
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Сборка
+        shell: cmd
+        run: |
+          cd src
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DLLAMA_CURL=OFF -DBUILD_SHARED_LIBS=ON
+          cmake --build build --config Release -j 4 --target llama-server llama-cli llama-bench
+      - name: Упаковка
+        shell: bash
+        run: |
+          mkdir out
+          cp src/build/bin/*.exe src/build/bin/*.dll out/ 2>/dev/null || true
+          cp "$CUDA_PATH/bin/cudart64_12.dll" "$CUDA_PATH"/bin/cublas64_12.dll "$CUDA_PATH"/bin/cublasLt64_12.dll out/
+          cd out && 7z a ../${{ inputs.project }}-${SHA}-win-cuda12-sm86.zip *
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.project }}-${{ env.SHA }}
+          files: ${{ inputs.project }}-*.zip
