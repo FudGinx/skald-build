@@ -1,0 +1,175 @@
+diff --git a/include/llama.h b/include/llama.h
+index 9cc17a8..4a9fe13 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1131,6 +1131,10 @@ extern "C" {
+     // If set to true, the model will only attend to the past tokens
+     LLAMA_API void llama_set_causal_attn(struct llama_context * ctx, bool causal_attn);
+ 
++    // Number of experts used per token in MoE models for the following decode calls.
++    // 0 restores the model default; values above the model default are clamped. (skald patch)
++    LLAMA_API void llama_set_n_expert_used(struct llama_context * ctx, int32_t n_expert_used);
++
+     // Returns whether the context is currently using causal attention
+     LLAMA_API bool llama_get_causal_attn(const struct llama_context * ctx);
+ 
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 88cc056..545f317 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1675,6 +1675,16 @@ void llama_context::set_causal_attn(bool value) {
+     cparams.causal_attn = value;
+ }
+ 
++void llama_context::set_n_expert_used(int32_t n) {
++    // форма графа меняется только по числу экспертов; граф пересоберётся (allow_reuse сравнивает это поле),
++    // резерв планировщика сделан под максимум модели, меньшее число в него помещается
++    const uint32_t v = n > 0 ? std::min<uint32_t>((uint32_t) n, model.hparams.n_expert_used()) : 0;
++    if (v != cparams.n_expert_used_override) {
++        LLAMA_LOG_DEBUG("%s: n_expert_used = %u\n", __func__, v);
++        cparams.n_expert_used_override = v;
++    }
++}
++
+ bool llama_context::get_causal_attn() const {
+     return cparams.causal_attn;
+ }
+@@ -4646,6 +4656,10 @@ void llama_set_causal_attn(llama_context * ctx, bool causal_attn) {
+     ctx->set_causal_attn(causal_attn);
+ }
+ 
++void llama_set_n_expert_used(llama_context * ctx, int32_t n_expert_used) {
++    ctx->set_n_expert_used(n_expert_used);
++}
++
+ bool llama_get_causal_attn(const llama_context * ctx) {
+     return ctx->get_causal_attn();
+ }
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 3e3921c..58669c9 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -138,6 +138,7 @@ struct llama_context {
+     bool supports_state_row() const;
+     void set_nextn_layer_offset(int32_t offset);
+     void set_causal_attn(bool value);
++    void set_n_expert_used(int32_t n);
+ 
+     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
+ 
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index d1e7e12..a63e56c 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -74,4 +74,7 @@ struct llama_cparams {
+ 
+     // context whose h_nextn device buffer holds the state rows of a batch, see llama_set_ctx_state_src()
+     llama_context * ctx_state_src;
++
++    // skald: число экспертов на слово для следующих вызовов (0 = как в модели); меняется между запросами без перезапуска
++    uint32_t n_expert_used_override = 0;
+ };
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 948a02c..3f9b90d 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1735,7 +1735,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
+     n_embd_head_v    (hparams.n_embd_head_v()),
+     n_embd_v_gqa     (hparams.n_embd_v_gqa()),
+     n_expert         (hparams.n_expert),
+-    n_expert_used    (hparams.n_expert_used()),
++    n_expert_used    (cparams.n_expert_used_override > 0 ? std::min<uint32_t>(cparams.n_expert_used_override, hparams.n_expert_used())
++                                                         : hparams.n_expert_used()),
+     freq_base        (cparams.rope_freq_base),
+     freq_scale       (cparams.rope_freq_scale),
+     ext_factor       (cparams.yarn_ext_factor),
+@@ -2748,7 +2749,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+     // Use per-layer n_expert_used to bound the graph even during warmup (avoids
+     // the large-add-nodes issue for uniform arches; for Puzzle the per-layer
+     // value is correct). ref: https://github.com/ggml-org/llama.cpp/pull/14753
+-    const uint32_t n_expert_used_il = hparams.n_expert_used(il);
++    const uint32_t n_expert_used_il = std::min<uint32_t>(hparams.n_expert_used(il), (uint32_t) n_expert_used);
+     for (uint32_t i = 0; i < n_expert_used_il; ++i) {
+         cur_experts[i] = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], i*experts->nb[1]);
+ 
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index a9e1550..f93aff9 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -978,6 +978,7 @@ struct llm_graph_params {
+             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
+             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
+             cparams.causal_attn             == other.cparams.causal_attn             &&
++            cparams.n_expert_used_override  == other.cparams.n_expert_used_override  &&
+             layer_inp_dev == other.layer_inp_dev &&
+             layer_inp_src == other.layer_inp_src &&
+             h_nextn_dev   == other.h_nextn_dev   &&
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 063eb89..675fa7b 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4652,6 +4652,25 @@ private:
+             }
+         }
+ 
++        // skald: число экспертов на слово для этого шага. Если все занятые слоты попросили своё — берём наибольшее
++        // (точнее), если хоть один не просил — значение сервера по умолчанию.
++        {
++            int32_t n_exp = 0;
++            bool all_set = true, any = false;
++            for (const auto & slot : slots) {
++                if (!slot.is_processing() || !slot.task) {
++                    continue;
++                }
++                any = true;
++                if (slot.task->params.n_experts > 0) {
++                    n_exp = std::max(n_exp, slot.task->params.n_experts);
++                } else {
++                    all_set = false;
++                }
++            }
++            llama_set_n_expert_used(ctx_tgt, (any && all_set) ? n_exp : 0);
++        }
++
+         bool has_output = false;
+         for (int i = off; i < off + batch.view.size(); ++i) {
+             has_output |= batch.tokens[i].output;
+diff --git a/tools/server/server-schema.cpp b/tools/server/server-schema.cpp
+index e111e98..7198841 100644
+--- a/tools/server/server-schema.cpp
++++ b/tools/server/server-schema.cpp
+@@ -53,6 +53,10 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
+         ->set_hard_limits(0, INT32_MAX)
+         ->set_desc("Specify the minimum line indentation for the generated text in number of whitespace characters. Useful for code completion tasks"));
+ 
++    add((new field_num("n_experts", params.n_experts))
++        ->set_hard_limits(0, 256)
++        ->set_desc("MoE models: number of experts per token for this request (0 = server default). Lower is faster, higher is more accurate"));
++
+     add((new field_num("n_keep", params.n_keep))
+         ->set_hard_limits(-1, INT32_MAX)
+         ->set_desc("Specify the number of tokens from the initial prompt to retain when context size is exceeded. Use -1 to retain all tokens from the prompt"));
+diff --git a/tools/server/server-task.cpp b/tools/server/server-task.cpp
+index 54c4ae5..bf74cfb 100644
+--- a/tools/server/server-task.cpp
++++ b/tools/server/server-task.cpp
+@@ -122,6 +122,7 @@ json task_params::to_json(bool only_metrics) const {
+         {"max_tokens",                n_predict},
+         {"n_predict",                 n_predict}, // TODO: deduplicate?
+         {"n_keep",                    n_keep},
++        {"n_experts",                 n_experts},
+         {"n_discard",                 n_discard},
+         {"ignore_eos",                sampling.ignore_eos},
+         {"stream",                    stream},
+diff --git a/tools/server/server-task.h b/tools/server/server-task.h
+index 234cd36..5040446 100644
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -88,6 +88,7 @@ struct task_params {
+     int32_t n_predict = -1; // new tokens to predict
+     int32_t n_indent  =  0; // minimum line indentation for the generated text in number of whitespace characters
+     int32_t n_cmpl    =  1; // number of completions to generate from this prompt
++    int32_t n_experts =  0; // skald: experts per token for MoE models for this request (0 = server default)
+ 
+     int32_t n_cache_reuse = 0; // min chunk size to attempt reusing from the cache via KV shifting (0 = disabled)
+ 
