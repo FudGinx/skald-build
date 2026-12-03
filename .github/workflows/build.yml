@@ -26,12 +26,12 @@ jobs:
           if [ "${{ inputs.project }}" = "llama.cpp" ]; then URL=https://github.com/ggml-org/llama.cpp; else URL=https://github.com/ikawrakow/ik_llama.cpp; fi
           git clone "$URL" src
           cd src && git checkout "${{ inputs.ref }}" && echo "SHA=$(git rev-parse --short HEAD)" >> $GITHUB_ENV
-          for p in ../patches/${{ inputs.project }}/*.patch; do [ -f "$p" ] && git apply "$p" && echo "применён $p"; done; true
+          for p in ../patches/${{ inputs.project }}/*.patch; do [ -f "$p" ] || continue; git apply "$p" || exit 1; echo "применён $p"; done
       - uses: Jimver/cuda-toolkit@v0.2.19
         with:
           cuda: "12.4.1"
           method: network
-          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "thrust", "visual_studio_integration"]'
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "thrust", "nvml_dev", "visual_studio_integration"]'
       - uses: ilammy/msvc-dev-cmd@v1
       - name: Сборка
         shell: cmd
